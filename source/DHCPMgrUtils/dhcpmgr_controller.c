@@ -48,6 +48,19 @@
 
 static void* DhcpMgr_MainController( void *arg );
 
+/*
+ * Maximum number of times to retry DHCPv6 client start when the erouter0
+ * link-local address DAD has not completed within DhcpMgr_checkLinkLocalAddress's
+ * wait window (~5 s per call).  6 retries gives ~30 s of total wait before
+ * giving up, which covers slow CMTS DAD response scenarios seen in the field
+ * (RDKB-66284).
+ *
+ * Single-interface assumption: only one DHCPv6 WAN client (erouter0) exists
+ * on RDKB devices, so a single file-scope counter is sufficient.
+ */
+#define MAX_V6LL_DAD_RETRIES  6
+static int g_v6ll_dad_retry_count = 0;
+
 /**
  * @brief Starts the main controller thread.
  *
@@ -604,7 +617,41 @@ static void* DhcpMgr_MainController( void *args )
                     }
                     else if(DhcpMgr_checkLinkLocalAddress(pDhcp6c->Cfg.Interface)== FALSE)
                     {
-                        //Link local failed. Retry
+                        /*
+                         * Link-local DAD did not complete within the wait window.
+                         * DhcpMgr_checkLinkLocalAddress() has already force-toggled
+                         * disable_ipv6 to regenerate the link-local address, but that
+                         * completes asynchronously.
+                         *
+                         * Previous behaviour: silently abandon dibbler startup, leaving
+                         * Info.Status == Disabled and IPv6 permanently down (RDKB-66284).
+                         *
+                         * Fix: keep bEnabled TRUE so the controller loop retries on the
+                         * next 250 ms iteration.  Cap retries at MAX_V6LL_DAD_RETRIES
+                         * (~30 s total) to avoid an infinite loop if DAD never resolves
+                         * (e.g. duplicate address or broken CMTS link).
+                         */
+                        g_v6ll_dad_retry_count++;
+
+                        if (g_v6ll_dad_retry_count > MAX_V6LL_DAD_RETRIES)
+                        {
+                            DHCPMGR_LOG_ERROR("%s %d: link-local DAD never completed for %s "
+                                              "after %d retries, giving up\n",
+                                              __FUNCTION__, __LINE__,
+                                              pDhcp6c->Cfg.Interface, g_v6ll_dad_retry_count);
+                            g_v6ll_dad_retry_count = 0;
+                            pDhcp6c->Cfg.bEnabled = FALSE;
+                            DhcpMgr_PublishDhcpV6Event(pDhcp6c, DHCP_CLIENT_FAILED);
+                        }
+                        else
+                        {
+                            DHCPMGR_LOG_WARNING("%s %d: link-local not ready for %s, "
+                                                "will retry (attempt %d/%d)\n",
+                                                __FUNCTION__, __LINE__,
+                                                pDhcp6c->Cfg.Interface,
+                                                g_v6ll_dad_retry_count, MAX_V6LL_DAD_RETRIES);
+                            /* Leave Info.Status == Disabled so the next loop iteration retries */
+                        }
                     }
                     else
                     {
@@ -622,6 +669,7 @@ static void* DhcpMgr_MainController( void *args )
 
                         if(pDhcp6c->Info.ClientProcessId > 0 ) 
                         {
+                            g_v6ll_dad_retry_count = 0; /* DAD succeeded, reset counter */
                             pDhcp6c->Info.Status = COSA_DML_DHCP_STATUS_Enabled;
                             DHCPMGR_LOG_INFO("%s %d: dhcpv6 client for %s started PID : %d \n", __FUNCTION__, __LINE__, pDhcp6c->Cfg.Interface, pDhcp6c->Info.ClientProcessId);
                             DhcpMgr_PublishDhcpV6Event(pDhcp6c, DHCP_CLIENT_STARTED);
@@ -662,6 +710,7 @@ static void* DhcpMgr_MainController( void *args )
                     DHCPMGR_LOG_INFO("%s %d: Stopping the dhcpv6 client : %s PID : %d \n",__FUNCTION__, __LINE__, pDhcp6c->Cfg.Interface, pDhcp6c->Info.ClientProcessId);
                     //Always send release and stop the client. 
                     send_dhcpv6_release(pDhcp6c->Info.ClientProcessId);
+                    g_v6ll_dad_retry_count = 0; /* reset DAD retry counter for next enable cycle */
                     pDhcp6c->Info.Status = COSA_DML_DHCP_STATUS_Disabled;
                     pDhcp6c->Cfg.Renew = FALSE;
                     DhcpMgr_PublishDhcpV6Event(pDhcp6c, DHCP_LEASE_DEL); //Send lease expired event
